@@ -735,47 +735,90 @@ async function renderCount(el){
 
 async function renderWhCount(el){
   const { wh } = view;
-  const [cv, pr] = await Promise.all([
-    db.rpc('wcount_employee_view', { p_wh: wh.id, p_date: ymd(new Date()) }),
-    db.from('products').select('id,code,name,is_active').order('name')
-  ]);
+  const tok = renderWhCount.tok = (renderWhCount.tok || 0) + 1;
+  const loadView = () => db.rpc('wcount_employee_view', { p_wh: wh.id, p_date: ymd(new Date()) });
+  const [cv, pr] = await Promise.all([loadView(), db.from('products').select('id,code,name,is_active').order('name')]);
   if (cv.error) throw cv.error; if (pr.error) throw pr.error;
-  const all = cv.data || [], prods = pr.data || [];
-  const rows = all.filter(r => r.state === 'recount' || r.state === 'todo');
-  const waiting = all.filter(r => r.state === 'pending').length, done = all.filter(r => r.state === 'verified').length;
-  const known = new Set(all.map(r => r.product_id));
-  const list = rows.map(r => ({ id: r.product_id, code: r.product_code, name: r.product_name, recount: r.state === 'recount', note: r.recount_note }));
-  const vals = {}, res = {};
+  let all = cv.data || [];
+  const prods = pr.data || [];
+  const open = r => r.state === 'recount' || r.state === 'todo';
+  const asItem = r => ({ id: r.product_id, code: r.product_code, name: r.product_name, recount: r.state === 'recount', note: r.recount_note });
+  const list = all.filter(open).map(asItem);
+  const takenLog = [], vals = {}, res = {};
+  let busy = false, needDraw = false;
   const ui = countRowUI(el, list, vals, res, 'wcount_check', { p_wh: wh.id });
   const upd = ui.upd;
+
+  const renderTaken = () => {
+    const b = el.querySelector('#tkn'); if (!b) return;
+    b.classList.toggle('hidden', !takenLog.length);
+    b.innerHTML = takenLog.length ? '<b>Already counted by others (' + takenLog.length + ')</b><span>' + takenLog.slice(0, 5).map(x => esc(x.name) + ' - ' + esc(x.by)).join('; ') + (takenLog.length > 5 ? '; ...' : '') + '</span>' : '';
+  };
+
   const draw = () => {
+    needDraw = false;
+    const known = new Set(all.map(r => r.product_id));
     const extra = prods.filter(p => p.is_active && !known.has(p.id) && !list.some(x => x.id === p.id));
+    const waiting = all.filter(r => r.state === 'pending').length, done = all.filter(r => r.state === 'verified').length;
     el.innerHTML = `<button class="back" id="bk">&larr; ${esc(wh.name)}</button>
       <div class="crumb"><h2>Physical count - ${esc(wh.name)}</h2></div>
-      <div class="hint" style="margin:0 0 12px">Count the total quantity of each product in this whole warehouse (all shelves together) and enter it in pcs. Leave a row empty to skip it. Your count is sent to a master or admin for verification. Products already counted today are not shown again.</div>
+      <div class="hint" style="margin:0 0 12px">Count the total quantity of each product in this whole warehouse (all shelves together) and enter it in pcs. Leave a row empty to skip it. Your count is sent to a master or admin for verification. A product that another user has already submitted is removed from this list automatically.</div>
       ${waiting || done ? `<div class="hint" style="margin:0 0 12px">Awaiting verification: <b>${waiting}</b> &middot; Verified today: <b>${done}</b></div>` : ''}
+      <div class="sumc hidden" id="tkn" style="border-left-color:var(--err);margin-bottom:10px"></div>
       ${list.length ? `<div class="scroll"><table><thead><tr><th>Code</th><th>Product</th><th>Counted (pcs)</th><th>Status</th></tr></thead><tbody>
       ${list.map(p => `<tr data-id="${p.id}"><td>${esc(p.code)}</td><td>${esc(p.name)}${p.recount ? ` <span class="badge b-bad">Recount</span>${p.note ? `<small style="display:block;color:var(--mut)">${esc(p.note)}</small>` : ''}` : ''}</td>
-        <td><input class="ci" type="number" min="0" step="1" inputmode="numeric" value="${esc(vals[p.id] ?? '')}" aria-label="Counted pcs"></td><td class="rs"></td></tr>`).join('')}</tbody></table></div>` : '<div class="empty">There are no products to count in this warehouse right now.</div>'}
+        <td><input class="ci" type="number" min="0" step="1" inputmode="numeric" value="${esc(vals[p.id] ?? '')}" aria-label="Counted pcs"></td><td class="rs"></td></tr>`).join('')}</tbody></table></div>` : '<div class="empty">There are no products left to count in this warehouse right now.</div>'}
       <div class="row" style="margin-top:12px"><select id="xp" aria-label="Add a product that is not on the list"><option value="">Add a product that is not on the list...</option>${extra.map(p => `<option value="${p.id}">${esc(p.code)} - ${esc(p.name)}</option>`).join('')}</select><button class="btn light" id="xa">Add</button></div>
       <div class="cbar"><span id="csum"></span><button class="btn" id="csave">Submit for verification</button></div>`;
     $('#bk').onclick = () => go({ t: 'shelves', wh });
     el.querySelectorAll('input.ci').forEach(i => i.oninput = () => { const id = i.closest('tr').dataset.id; vals[id] = i.value; upd(); ui.schedule(id); });
     $('#xa').onclick = () => { const id = $('#xp').value; if (!id) return; const p = prods.find(x => x.id === id); list.push({ id, code: p.code, name: p.name, recount: false }); draw(); };
     $('#csave').onclick = save;
-    upd();
+    renderTaken(); upd();
   };
+
+  const refresh = async quiet => {
+    if (renderWhCount.tok !== tok || busy || !el.querySelector('#csave')) return;
+    const { data, error } = await loadView();
+    if (error || !data || renderWhCount.tok !== tok) return;
+    all = data;
+    const st = new Map(all.map(r => [r.product_id, r]));
+    let removed = 0;
+    for (let i = list.length - 1; i >= 0; i--) {
+      const p = list[i], r = st.get(p.id);
+      if (r && !open(r)) {
+        takenLog.unshift({ name: p.name, by: r.counted_by_name || 'another user' });
+        delete vals[p.id]; delete res[p.id];
+        const row = el.querySelector('tr[data-id="' + p.id + '"]'); if (row) row.remove();
+        list.splice(i, 1); removed++;
+      }
+    }
+    all.filter(open).forEach(r => { if (!list.some(x => x.id === r.product_id)) { list.push(asItem(r)); needDraw = true; } });
+    if (removed && !quiet) toast(removed + ' product(s) were already counted by someone else and were removed from your list.');
+    const a = document.activeElement;
+    const typing = !!(a && el.contains(a) && /INPUT|TEXTAREA|SELECT/.test(a.tagName));
+    if (!list.length || (needDraw && !typing)) draw(); else { renderTaken(); upd(); }
+  };
+
   const save = async () => {
     const items = list.filter(p => vals[p.id] != null && vals[p.id] !== '').map(p => ({ product_id: p.id, counted: parseInt(vals[p.id], 10) || 0 }));
     if (!items.length) return toast('Enter the counted quantity for at least one product.');
     if (!confirm('Submit the count of ' + items.length + ' product(s) for verification?')) return;
-    const btn = $('#csave'); btn.disabled = true; btn.textContent = 'Submitting...';
+    const btn = $('#csave'); btn.disabled = true; btn.textContent = 'Submitting...'; busy = true;
     const now = new Date();
-    const { error } = await db.rpc('wcount_submit', { p_wh: wh.id, p_items: items, p_device_time: now.toISOString(), p_date: ymd(now) });
+    const { data, error } = await db.rpc('wcount_submit', { p_wh: wh.id, p_items: items, p_device_time: now.toISOString(), p_date: ymd(now) });
+    busy = false;
     if (error) { btn.disabled = false; btn.textContent = 'Submit for verification'; return toast(error.message || 'Could not submit the count.'); }
-    toast('Count submitted for verification (' + items.length + ' products).');
+    const sub = Number(data && data.submitted || 0), skp = Number(data && data.skipped || 0);
+    toast(skp ? sub + ' submitted. ' + skp + ' skipped because another user had already counted them.' : 'Count submitted for verification (' + sub + ' products).');
+    if (!sub) { btn.disabled = false; btn.textContent = 'Submit for verification'; return refresh(true); }
     go({ t: 'shelves', wh });
   };
+
+  const timer = setInterval(() => {
+    if (renderWhCount.tok !== tok || !el.querySelector('#csave')) { clearInterval(timer); return; }
+    refresh(false);
+  }, 8000);
   draw();
 }
 
