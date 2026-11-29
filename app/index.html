@@ -2221,7 +2221,8 @@ boot();
 </script>
 <script>
 /* BinCard Pro - To-Do module (add-on).
-   Adds the To-Do sidebar menu, the To-Do page, and the Pending / Overdue / Done today cards on the dashboard. */
+   Adds the To-Do sidebar menu, the To-Do page, and the Pending / Overdue / Done today cards on the dashboard.
+   Task creation: master / admin, plus employees who were given the permission. */
 (function () {
   'use strict';
   if (typeof db === 'undefined' || typeof go !== 'function' || typeof render !== 'function') return;
@@ -2242,6 +2243,7 @@ boot();
   /* ---------- helpers ---------- */
   let tFilter = 'pending';
   const todayStr = () => ymd(new Date());
+  const canCreate = () => isAdmin() || !!(me && me.can_create_todo);
   const dueLbl = d => d ? fmtD(d + 'T12:00:00+06:00') : '';
   const isOver = t => t.status === 'pending' && t.due_date && t.due_date < todayStr();
   const EV_LBL = { created: 'Created', edited: 'Edited', completed: 'Completed', reopened: 'Reopened', cancelled: 'Cancelled' };
@@ -2421,7 +2423,7 @@ boot();
     el.innerHTML = '<div id="tdRoot"><div class="d-eye">UOLL &middot; Tasks</div><h2 class="d-hi">To-Do</h2>'
       + '<p class="d-subt">' + (admin ? 'Give work to your team and check the photo proof when it is done.' : 'Your pending work. Finish a task, then take a photo as proof.') + '</p>'
       + '<div class="d-act"><span class="d-seg">' + segs.map(s => '<button data-f="' + s[0] + '" class="' + (tFilter === s[0] ? 'on' : '') + '">' + s[1] + ' (' + (cnt[s[0]] || 0) + ')</button>').join('') + '</span>'
-      + (admin ? '<button class="btn" id="tdNew">New task</button>' : '') + '</div>'
+      + (canCreate() ? '<button class="btn" id="tdNew">New task</button>' : '') + '</div>'
       + (over ? '<div class="sumc" style="border-left-color:var(--err);margin-bottom:12px"><b>' + over + ' overdue task(s)</b><span>Past the last date</span></div>' : '')
       + (list.length ? '<div class="td-list">' + list.map(card).join('') + '</div>' : '<div class="empty">' + (tFilter === 'pending' ? 'No pending tasks. Everything is done.' : 'Nothing to show here.') + '</div>') + '</div>';
     const root = document.getElementById('tdRoot');
@@ -2487,6 +2489,32 @@ boot();
         + c('Done today', 'check', n0(data.done_today), 'Tasks completed today', '', 'done'));
       grid.querySelectorAll('[data-tdgo]').forEach(b => b.onclick = () => { tFilter = b.dataset.tdgo; go({ t: 'todo' }); });
     } catch (e) { /* dashboard still works without the To-Do cards */ }
+  };
+
+  /* ---------- Users page: To-Do creator permission (master / admin) ---------- */
+  const _users = renderUsers;
+  renderUsers = async function (el) {
+    await _users(el);
+    if (!isAdmin()) return;
+    try {
+      const { data } = await db.rpc('todo_creators_list');
+      const allowed = new Set((data || []).map(x => x.id));
+      el.querySelectorAll('[data-ed]').forEach(editBtn => {
+        const row = editBtn.closest('.item');
+        if (!row || row.textContent.indexOf('Employee') === -1) return;
+        const id = editBtn.dataset.ed, on = allowed.has(id);
+        const b = document.createElement('button');
+        b.className = 'btn ghost';
+        b.style.color = on ? 'var(--err)' : 'var(--pri)';
+        b.textContent = on ? 'Remove task access' : 'Allow tasks';
+        b.onclick = async () => {
+          const { error } = await db.rpc('set_todo_creator', { p_user: id, p_allowed: !on });
+          if (error) toast(error.message || 'Could not update the permission.');
+          else { toast(on ? 'Task creation removed.' : 'This employee can now create tasks.'); render(); }
+        };
+        editBtn.before(b);
+      });
+    } catch (e) { /* permission buttons are optional */ }
   };
 
   const nav = document.querySelector('.tabs');
