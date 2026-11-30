@@ -1161,21 +1161,69 @@ const qtyCell = n => String(Number(n || 0));
 
 async function renderBinCard(el){
   const { wh, shelf } = view;
-  const { data, error } = await db.rpc('shelf_bin_card', { p_shelf: shelf.id, p_from: bcRange.from, p_to: bcRange.to });
-  if (error) throw error;
-  const all = data || [];
+  const startMs = new Date(bcRange.from + 'T00:00:00+06:00').getTime();
+  const preTo = new Date(new Date(bcRange.from + 'T12:00:00+06:00').getTime() - 86400000).toLocaleDateString('en-CA', dhaka);
+  const [cur, pre] = await Promise.all([
+    db.rpc('shelf_bin_card', { p_shelf: shelf.id, p_from: bcRange.from, p_to: bcRange.to }),
+    bcRange.from > '2020-01-01' ? db.rpc('shelf_bin_card', { p_shelf: shelf.id, p_from: '2020-01-01', p_to: preTo }) : Promise.resolve({ data: [] })
+  ]);
+  if (cur.error) throw cur.error;
+  const byTime = (a, b) => new Date(a.entry_time) - new Date(b.entry_time);
+  const real = (cur.data || []).slice().sort(byTime);
+  const before = (pre.error ? [] : (pre.data || [])).slice().sort(byTime);
+
+  /* Opening (balance brought forward) of every product at the start of the selected period */
+  const open = new Map();
+  before.forEach(x => open.set(x.product_code, { name: x.product_name, per: x.pcs_per_carton, qty: Number(x.balance_after) }));
+  const firstIn = new Map();
+  real.forEach(x => { if (!firstIn.has(x.product_code)) firstIn.set(x.product_code, x); });
+  firstIn.forEach((x, k) => {
+    if (real.length < 1000 || !open.has(k)) open.set(k, { name: x.product_name, per: x.pcs_per_carton, qty: Number(x.balance_before) });
+  });
+  const bfRows = isAdmin() && bcRange.from > '2020-01-01'
+    ? [...open.entries()].filter(([k, o]) => o.qty > 0 || firstIn.has(k)).map(([k, o]) => ({
+        bf: true, entry_time: new Date(startMs).toISOString(), product_code: k, product_name: o.name, pcs_per_carton: o.per,
+        entry_type: 'bf', total_pcs: 0, note: null, issue_no: '', party: 'Balance brought forward',
+        balance_before: o.qty, balance_after: o.qty, concern_name: '', audit_name: null, audit_time: null }))
+        .sort((a, b) => String(a.product_name).localeCompare(String(b.product_name)))
+    : [];
+  const all = bfRows.concat(real);
+
   const meta = new Map();
   try {
     const mr = await rpcAll('bin_card_meta', { p_shelf: shelf.id, p_from: bcRange.from, p_to: bcRange.to });
     mr.forEach(m => meta.set(m.product_code + '|' + new Date(m.entry_time).getTime() + '|' + m.total_pcs + '|' + m.entry_type, m));
   } catch (e) { /* bin card still works without correction tools */ }
-  const mt = x => meta.get(x.product_code + '|' + new Date(x.entry_time).getTime() + '|' + x.total_pcs + '|' + x.entry_type);
+  const mt = x => x.bf ? null : meta.get(x.product_code + '|' + new Date(x.entry_time).getTime() + '|' + x.total_pcs + '|' + x.entry_type);
   const prods = [...new Map(all.map(x => [x.product_code, x.product_name])).entries()].sort((a, b) => a[1].localeCompare(b[1]));
   if (bcProd && !prods.some(x => x[0] === bcProd)) bcProd = '';
   const rows = all.filter(x => !bcProd || x.product_code === bcProd);
-  const unaudited = rows.filter(x => !x.audit_name).length;
+  const unaudited = rows.filter(x => !x.bf && !x.audit_name).length;
+
+  /* Period summary: opening, received, issued, adjustment, closing */
+  const sumMap = new Map();
+  if (isAdmin()) {
+    open.forEach((o, k) => { if (!bcProd || k === bcProd) sumMap.set(k, { name: o.name, op: o.qty, rec: 0, iss: 0, cl: o.qty }); });
+    real.forEach(x => {
+      if (bcProd && x.product_code !== bcProd) return;
+      let s = sumMap.get(x.product_code);
+      if (!s) { s = { name: x.product_name, op: Number(x.balance_before), rec: 0, iss: 0, cl: 0 }; sumMap.set(x.product_code, s); }
+      if (x.entry_type === 'in') s.rec += Number(x.total_pcs);
+      if (x.entry_type === 'out') s.iss += Number(x.total_pcs);
+      s.cl = Number(x.balance_after);
+    });
+  }
+  const sumList = [...sumMap.entries()].filter(([, s]) => s.op || s.rec || s.iss || s.cl).sort((a, b) => String(a[1].name).localeCompare(String(b[1].name)));
+  const sT = sumList.reduce((t, [, s]) => { t.op += s.op; t.rec += s.rec; t.iss += s.iss; t.cl += s.cl; return t; }, { op: 0, rec: 0, iss: 0, cl: 0 });
+  const adj = s => s.cl - s.op - s.rec + s.iss;
+  const isMonth = bcRange.from.slice(8) === '01';
+  const periodLbl = (isMonth ? monthLbl(bcRange.from.slice(0, 7)) + ' - ' : '') + bcRange.from + ' to ' + bcRange.to;
+
   el.innerHTML = `<button class="back" id="bk">&larr; Shelf ${esc(shelf.name)}</button>
     <div class="noprint">
+      <div class="row" style="align-items:flex-end"><button class="btn light" id="bpm">&larr; Previous month</button>
+        <div style="flex:1.4"><label for="bmo">Month</label><input type="month" id="bmo" value="${esc(bcRange.from.slice(0, 7))}"></div>
+        <button class="btn light" id="bnm">Next month &rarr;</button></div>
       <div class="row"><div style="flex:1"><label for="bf">From</label><input type="date" id="bf" value="${bcRange.from}"></div>
         <div style="flex:1"><label for="bt">To</label><input type="date" id="bt" value="${bcRange.to}"></div>
         <div style="flex:1.5"><label for="bp">Product</label><select id="bp"><option value="">All products</option>${prods.map(x => `<option value="${esc(x[0])}" ${x[0] === bcProd ? 'selected' : ''}>${esc(x[0])} - ${esc(x[1])}</option>`).join('')}</select></div></div>
@@ -1188,22 +1236,38 @@ async function renderBinCard(el){
     <div class="paperhead">
       <div><b style="font-size:18px">Ultimate Organic Life Ltd.</b><small>Noor Tower H#29/31, R#01, B#D, Sec# 02, Aftabnagar, Badda, Dhaka-1212</small></div>
       <div><b>Warehouse :</b> ${esc(wh.name)}<br><b>Shelf No :</b> ${esc(shelf.name)}</div>
-      <div><b>Bin Card :</b> Shelf ${esc(shelf.name)}<small>${esc(bcRange.from)} to ${esc(bcRange.to)}</small></div>
+      <div><b>Bin Card :</b> Shelf ${esc(shelf.name)}<small>${esc(periodLbl)}</small></div>
     </div>
     ${rows.length ? `<div class="scroll"><table class="bc bcard"><thead><tr><th>Date</th><th>Time</th><th>Product Name</th>${isAdmin() ? '<th class="n">Opening Qty</th>' : ''}<th>Department / Supplier / Location</th><th>Issue No</th><th class="n">Issued Qty (Transfer)</th><th class="n">Received Qty (Stock in)</th><th class="n">Closing Qty</th><th>Concern Person</th><th>Audit Person</th>${isAdmin() ? '<th class="noprint">Action</th>' : ''}</tr></thead><tbody>
       ${rows.map(x => { const per = x.pcs_per_carton || 1, isOut = x.entry_type === 'out', isIn = x.entry_type === 'in';
         const m = mt(x), nt = noteShown(x), n1 = x.note || '';
-        const rvOk = isAdmin() && m && !m.reversed && !m.is_reversal && (x.entry_type === 'in' || x.entry_type === 'out') && (!/^Transfer (to|from)/.test(n1) || /^Transfer to location:/.test(n1));
-        return `<tr class="${m && (m.reversed || m.is_reversal) ? 'rv' : ''}"><td>${esc(fmtD(x.entry_time))}</td><td>${esc(fmtT(x.entry_time))}</td><td class="w">${esc(x.product_code)} - ${esc(x.product_name)}</td>
+        const rvOk = !x.bf && isAdmin() && m && !m.reversed && !m.is_reversal && (x.entry_type === 'in' || x.entry_type === 'out') && (!/^Transfer (to|from)/.test(n1) || /^Transfer to location:/.test(n1));
+        return `<tr class="${m && (m.reversed || m.is_reversal) ? 'rv' : ''}" ${x.bf ? 'style="font-weight:700;background:#f1f7f3"' : ''}><td>${esc(fmtD(x.entry_time))}</td><td>${x.bf ? '' : esc(fmtT(x.entry_time))}</td><td class="w">${esc(x.product_code)} - ${esc(x.product_name)}</td>
         ${isAdmin() ? `<td class="n">${qtyCell(x.balance_before, per)}</td>` : ''}
         <td class="w">${esc(partyOf(x))}${badgesFor(x, m)}${nt ? `<small>${esc(nt)}</small>` : ''}</td><td>${esc(x.issue_no || '')}</td>
         <td class="n">${isOut ? qtyCell(x.total_pcs, per) : ''}</td><td class="n">${isIn ? qtyCell(x.total_pcs, per) : ''}</td>
         <td class="n"><b>${qtyCell(x.balance_after, per)}</b></td>
         <td class="w">${esc(x.concern_name || '')}</td><td class="w">${x.audit_name ? esc(x.audit_name) + `<small>${esc(fmtD(x.audit_time))}</small>` : ''}</td>${isAdmin() ? `<td class="noprint">${rvOk ? `<button class="btn ghost" data-rv="${esc(m.entry_id)}" style="color:var(--err);padding:4px 8px;font-size:12px">Reverse</button>` : ''}</td>` : ''}</tr>`; }).join('')}
-      </tbody></table></div>${all.length >= 1000 ? '<div class="hint noprint">Showing the latest 1000 entries of this period. Narrow the dates to see earlier entries.</div>' : ''}`
+      </tbody></table></div>${real.length >= 1000 ? '<div class="hint noprint">Showing the latest 1000 entries of this period. Narrow the dates to see earlier entries.</div>' : ''}`
       : '<div class="empty">No entries in the selected dates.</div>'}
+    ${sumList.length ? `<h3 class="cat" style="margin-top:22px">Period summary - ${esc(periodLbl)}</h3>
+      <div class="scroll"><table class="bc bcard"><thead><tr><th>Product Name</th><th class="n">Opening (B/F)</th><th class="n">Received</th><th class="n">Issued</th><th class="n">Adjustment</th><th class="n">Closing</th></tr></thead><tbody>
+      ${sumList.map(([k, s]) => `<tr><td class="w">${esc(k)} - ${esc(s.name)}</td><td class="n">${n0(s.op)}</td><td class="n">${n0(s.rec)}</td><td class="n">${n0(s.iss)}</td><td class="n">${n0(adj(s))}</td><td class="n"><b>${n0(s.cl)}</b></td></tr>`).join('')}
+      <tr><th>Total</th><th class="n">${n0(sT.op)}</th><th class="n">${n0(sT.rec)}</th><th class="n">${n0(sT.iss)}</th><th class="n">${n0(sT.cl - sT.op - sT.rec + sT.iss)}</th><th class="n">${n0(sT.cl)}</th></tr></tbody></table></div>
+      <div class="hint">Adjustment = physical count, opening balance and correction changes. The closing quantity of this period becomes the opening quantity of the next period.</div>` : ''}
     <div class="papersign"><span>Prepared By</span><span>Checked by</span><span>Approved by</span></div>`;
+  const setMonth = ym => {
+    const y = parseInt(ym.slice(0, 4), 10), m = parseInt(ym.slice(5, 7), 10);
+    bcRange.from = ym + '-01'; bcRange.to = ym + '-' + String(new Date(y, m, 0).getDate()).padStart(2, '0'); render();
+  };
+  const shiftMonth = d => {
+    const dt = new Date(parseInt(bcRange.from.slice(0, 4), 10), parseInt(bcRange.from.slice(5, 7), 10) - 1 + d, 1);
+    setMonth(dt.getFullYear() + '-' + String(dt.getMonth() + 1).padStart(2, '0'));
+  };
   $('#bk').onclick = () => go({ t: 'shelf', wh, shelf });
+  $('#bpm').onclick = () => shiftMonth(-1);
+  $('#bnm').onclick = () => shiftMonth(1);
+  $('#bmo').onchange = e => { if (e.target.value) setMonth(e.target.value); };
   $('#bf').onchange = e => { if (e.target.value) { bcRange.from = e.target.value; render(); } };
   $('#bt').onchange = e => { if (e.target.value) { bcRange.to = e.target.value; render(); } };
   $('#bp').onchange = e => { bcProd = e.target.value; render(); };
@@ -1218,7 +1282,7 @@ async function renderBinCard(el){
     if (!rows.length) return toast('No entries to download.');
     const q = v => '"' + String(v ?? '').replace(/"/g, '""') + '"';
     const head = ['Date', 'Time', 'Product Name', 'Opening Qty', 'Department/Supplier/Location', 'Issue No', 'Issued Qty', 'Received Qty', 'Closing Qty', 'Concern Person', 'Audit Person', 'Note'];
-    const lines = rows.map(x => [fmtD(x.entry_time), fmtT(x.entry_time), x.product_code + ' - ' + x.product_name, isAdmin() ? x.balance_before : '', partyOf(x), x.issue_no || '',
+    const lines = rows.map(x => [fmtD(x.entry_time), x.bf ? '' : fmtT(x.entry_time), x.product_code + ' - ' + x.product_name, isAdmin() ? x.balance_before : '', partyOf(x), x.issue_no || '',
       x.entry_type === 'out' ? x.total_pcs : '', x.entry_type === 'in' ? x.total_pcs : '', x.balance_after, x.concern_name || '', x.audit_name || '', x.note || ''].map(q).join(','));
     const blob = new Blob(['\ufeff' + [head.map(q).join(',')].concat(lines).join('\r\n')], { type: 'text/csv;charset=utf-8' });
     const a = document.createElement('a'); a.href = URL.createObjectURL(blob);
@@ -1233,7 +1297,6 @@ async function renderBinCard(el){
     toast(n + ' entries marked as audited.'); render();
   };
 }
-
 /* ---------- Users (master / admin) ---------- */
 const ROLE_LABEL = { master: 'Master', admin: 'Admin', employee: 'Employee' };
 async function callUsers(body){
