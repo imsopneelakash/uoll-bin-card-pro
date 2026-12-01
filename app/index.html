@@ -1180,7 +1180,7 @@ async function renderBinCard(el){
   firstIn.forEach((x, k) => {
     if (real.length < 1000 || !open.has(k)) open.set(k, { name: x.product_name, per: x.pcs_per_carton, qty: Number(x.balance_before) });
   });
-  const bfRows = isAdmin() && bcRange.from > '2020-01-01'
+const bfRows = bcRange.from > '2020-01-01'
     ? [...open.entries()].filter(([k, o]) => o.qty > 0 || firstIn.has(k)).map(([k, o]) => ({
         bf: true, entry_time: new Date(startMs).toISOString(), product_code: k, product_name: o.name, pcs_per_carton: o.per,
         entry_type: 'bf', total_pcs: 0, note: null, issue_no: '', party: 'Balance brought forward',
